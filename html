@@ -1,0 +1,268 @@
+/*
+ DERALEX BOUTIK
+ Gemini Smart Banner Backend
+ Cloudflare Workers
+*/
+
+const MODEL = "gemini-2.5-flash-image";
+
+const json = (data, status = 200, headers = {}) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      ...headers
+    }
+  });
+
+export default {
+  async fetch(request, env) {
+    const origin = request.headers.get("Origin") || "";
+
+    const allowedOrigins = [
+      "https://deralex-shop.github.io"
+    ];
+
+    const cors = allowedOrigins.includes(origin)
+      ? {
+          "Access-Control-Allow-Origin": origin,
+          "Vary": "Origin",
+          "Access-Control-Allow-Methods": "POST, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization"
+        }
+      : {};
+
+    if (request.method === "OPTIONS") {
+      return allowedOrigins.includes(origin)
+        ? new Response(null, { status: 204, headers: cors })
+        : json({ error: "Origine non autorisée" }, 403);
+    }
+
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && url.pathname === "/health") {
+      return json({
+        service: "DERALEX Gemini",
+        status: "ready",
+        model: MODEL
+      });
+    }
+
+    if (url.pathname !== "/generate" || request.method !== "POST") {
+      return json({ error: "Route introuvable" }, 404, cors);
+    }
+
+    if (!allowedOrigins.includes(origin)) {
+      return json({ error: "Origine non autorisée" }, 403, cors);
+    }
+
+    if (!env.GEMINI_API_KEY) {
+      return json({
+        error: "Clé Gemini non configurée"
+      }, 503, cors);
+    }
+
+    if (!env.FIREBASE_API_KEY || !env.FIREBASE_DATABASE_URL) {
+      return json({
+        error: "Configuration Firebase manquante"
+      }, 503, cors);
+    }
+
+    try {
+      // Vérification du compte Firebase
+      const token = (request.headers.get("Authorization") || "")
+        .replace(/^Bearer\s+/i, "");
+
+      if (!token) {
+        return json({ error: "Connexion requise" }, 401, cors);
+      }
+
+      const accountResponse = await fetch(
+        "https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=" +
+        encodeURIComponent(env.FIREBASE_API_KEY),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ idToken: token })
+        }
+      );
+
+      if (!accountResponse.ok) {
+        return json({ error: "Session Firebase invalide" }, 401, cors);
+      }
+
+      const account = await accountResponse.json();
+      const uid = account.users?.[0]?.localId;
+
+      if (!uid) {
+        return json({ error: "Utilisateur introuvable" }, 401, cors);
+      }
+
+      // Vérification de l'autorisation admin dans Realtime Database
+      const databaseURL = env.FIREBASE_DATABASE_URL.replace(/\/$/, "");
+
+      const adminResponse = await fetch(
+        databaseURL + "/admins/" + encodeURIComponent(uid) +
+        ".json?auth=" + encodeURIComponent(token)
+      );
+
+      if (!adminResponse.ok) {
+        return json({
+          error: "Vérification administrateur refusée"
+        }, 403, cors);
+      }
+
+      const adminValue = await adminResponse.json();
+
+      if (adminValue !== true) {
+        return json({
+          error: "Compte non autorisé comme administrateur"
+        }, 403, cors);
+      }
+
+      // Limite de taille du JSON envoyé
+      const length = Number(request.headers.get("Content-Length") || 0);
+
+      if (length > 4500000) {
+        return json({ error: "Image trop volumineuse" }, 413, cors);
+      }
+
+      const raw = await request.text();
+
+      if (raw.length > 4500000) {
+        return json({ error: "Image trop volumineuse" }, 413, cors);
+      }
+
+      const data = JSON.parse(raw);
+
+      const title = String(data.title || "Collection DERALEX")
+        .slice(0, 100);
+
+      const category = String(data.category || "Mode et accessoires")
+        .slice(0, 100);
+
+      const image = data.image;
+
+      if (
+        !image ||
+        !["image/jpeg", "image/png", "image/webp"].includes(image.mimeType) ||
+        typeof image.data !== "string" ||
+        image.data.length > 4000000 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)
+      ) {
+        return json({
+          error: "Photo JPEG, PNG ou WebP valide requise"
+        }, 400, cors);
+      }
+
+      const prompt = `
+Create a premium photorealistic ecommerce advertising banner.
+
+Brand: DERALEX BOUTIK.
+Product category: ${category}.
+Campaign: ${title}.
+
+Use the provided product photo as the main reference.
+
+Art direction:
+- Luxury commercial photography.
+- Sophisticated royal blue and gold visual identity.
+- Professional studio lighting.
+- Realistic shadows and reflections.
+- Premium fashion advertising quality.
+- One coherent wide advertising composition.
+- Lifestyle photography when appropriate.
+- Elegant environment adapted to the product.
+- High-quality materials and realistic textures.
+- Landscape 16:9 composition.
+
+Preserve the real product's appearance, shape,
+color and important visual details.
+
+Do not invent product features.
+Do not add prices, percentages or discount claims.
+Do not generate logos, text, letters or watermarks.
+
+Leave a visually readable area for HTML promotional
+text and buttons.
+
+The result must look like a professional ecommerce
+campaign photograph, not a cartoon or vector illustration.
+`;
+
+      // Appel réel à Gemini
+      const geminiResponse = await fetch(
+        "https://generativelanguage.googleapis.com/v1beta/models/" +
+        MODEL + ":generateContent",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": env.GEMINI_API_KEY
+          },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: prompt },
+                {
+                  inline_data: {
+                    mime_type: image.mimeType,
+                    data: image.data
+                  }
+                }
+              ]
+            }],
+            generationConfig: {
+              responseModalities: ["IMAGE"],
+              imageConfig: {
+                aspectRatio: "16:9"
+              }
+            }
+          })
+        }
+      );
+
+      const result = await geminiResponse.json();
+
+      if (!geminiResponse.ok) {
+        const code = result.error?.code;
+
+        return json({
+          success: false,
+          error: code === 429
+            ? "Limite Gemini atteinte"
+            : "Génération Gemini indisponible",
+          detail: result.error?.message?.slice(0, 250) || ""
+        }, geminiResponse.status, cors);
+      }
+
+      const parts = result.candidates?.[0]?.content?.parts || [];
+
+      const generated = parts.find(p =>
+        p.inlineData?.data
+      );
+
+      if (!generated) {
+        return json({
+          success: false,
+          error: "Gemini n'a retourné aucune image"
+        }, 502, cors);
+      }
+
+      return json({
+        success: true,
+        message: "Bannière générée avec succès",
+        image: {
+          mimeType: generated.inlineData.mimeType,
+          data: generated.inlineData.data
+        }
+      }, 200, cors);
+
+    } catch (error) {
+      return json({
+        success: false,
+        error: "Erreur pendant la génération"
+      }, 500, cors);
+    }
+  }
+};
